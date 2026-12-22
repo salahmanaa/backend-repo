@@ -1,0 +1,6 @@
+.git
+.github
+Jenkinsfile
+README.md
+maven/target
+*.log
