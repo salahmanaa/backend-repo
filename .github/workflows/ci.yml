@@ -1,0 +1,102 @@
+name: Backend CI/CD (Build & Push Docker Image)
+
+on:
+  push:
+    branches:
+      - main
+      - release
+      - develop
+  pull_request:
+    branches:
+      - main
+      - release
+  workflow_dispatch:
+
+env:
+  IMAGE_REPO: backend
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          cache: maven
+          cache-dependency-path: maven/pom.xml
+
+      - name: Build & Test Maven project
+        working-directory: maven
+        run: mvn -B clean verify
+
+      - name: Compute Docker image tags
+        id: meta
+        run: |
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          SAFE_BRANCH=$(echo "$BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          NAMESPACE="${{ secrets.DOCKERHUB_USERNAME || github.repository_owner }}"
+          IMAGE_NAME="${NAMESPACE}/${IMAGE_REPO}"
+          IMAGE_TAG="${SAFE_BRANCH}-${GITHUB_SHA}"
+          echo "branch=${SAFE_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Computed tag: ${IMAGE_NAME}:${IMAGE_TAG}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        run: |
+          docker build -t "${{ steps.meta.outputs.image_name }}:${{ steps.meta.outputs.image_tag }}" .
+
+      - name: Check Docker Hub credentials
+        id: dockerhub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Docker Hub push (configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets to enable)."
+          fi
+
+      - name: Login to Docker Hub
+        if: steps.dockerhub.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push Docker image
+        if: steps.dockerhub.outputs.enabled == 'true'
+        run: |
+          IMAGE_NAME="${{ steps.meta.outputs.image_name }}"
+          IMAGE_TAG="${{ steps.meta.outputs.image_tag }}"
+          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
+          if [ "${{ steps.meta.outputs.branch }}" = "main" ] || [ "${{ steps.meta.outputs.branch }}" = "release" ]; then
+            docker tag "${IMAGE_NAME}:${IMAGE_TAG}" "${IMAGE_NAME}:latest"
+            docker push "${IMAGE_NAME}:latest"
+          fi
+
+      - name: Trigger infra-deploy-repo workflow
+        if: steps.dockerhub.outputs.enabled == 'true' && (steps.meta.outputs.branch == 'main' || steps.meta.outputs.branch == 'release')
+        env:
+          DEPLOY_REPO_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_REPO_TOKEN" ]; then
+            echo "Skipping repository dispatch (DEPLOY_REPO_TOKEN not configured)."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DEPLOY_REPO_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository_owner }}/infra-deploy-repo/dispatches" \
+            -d "{\"event_type\":\"backend-updated\",\"client_payload\":{\"tag\":\"${{ steps.meta.outputs.image_tag }}\"}}"
